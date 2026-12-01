@@ -2,6 +2,7 @@
 const fs=require('node:fs/promises'),path=require('node:path'),crypto=require('node:crypto'),YAML=require('yaml');
 const {reconcile, selectionOwners}=require('./reconcile.cjs');
 const {isDeepStrictEqual}=require('node:util');
+const {normalizeNode}=require('./proxy-node.cjs');
 const {signature: sig, providerNodes}=require('./backend.cjs');
 const {ENTRY, EXIT, equal, readFile, writeFile, restoreFiles, updateSelector}=require('./clash.cjs');
 const MARK='// BEGIN LINKBOX MANAGED PROVIDERS',NOTICE=/剩余流量|重置剩余|套餐到期|官网续费|务必加Q群/;
@@ -16,15 +17,19 @@ function parseProfile(raw){
  catch (error) { if (!(error instanceof YAML.YAMLParseError)) throw error; return null; }
 }
 function sourceKey(url){const u=new URL(url);return /\/(client|subscribe)\/[A-Za-z0-9_-]{20,}$/.test(u.pathname)?u.pathname+'?'+u.search.slice(1):url}
+function clientRejected(document) {
+ return Array.isArray(document?.proxies) && document.proxies.some(node =>
+  /客户端版本太老|无法正常使用|请到文档下载新版客户端/.test(node?.name || ''));
+}
 function clean(document) {
- if (!Array.isArray(document?.proxies)) return null;
+ if (!Array.isArray(document?.proxies) || clientRejected(document)) return null;
  const seen = new Set(), proxies = [];
  for (const node of document.proxies) {
   if (typeof node?.name !== 'string' || !['name','type','server','port'].every(key => node[key])) return null;
   if ([ENTRY,EXIT,'DIRECT','REJECT'].includes(node.name) || NOTICE.test(node.name)) continue;
   if (seen.has(node.name)) return null;
   seen.add(node.name);
-  proxies.push(node);
+  proxies.push(normalizeNode(node));
  }
  return {...document, proxies};
 }
@@ -308,6 +313,7 @@ async function providerPayload(definition, clash, root, readCache, filtered) {
  let {payload} = definition;
  if (definition.path) payload = parseProfile(await readCache(clash.providerFile(root, definition.path)))?.proxies;
  if (!Array.isArray(payload)) throw Error('代理缓存不完整，未修改');
+ payload = payload.map(normalizeNode);
  if (!filtered) return payload;
  const accepts = nameFilter(definition);
  return payload.filter(node => accepts(node.name));
@@ -400,19 +406,24 @@ async function run(b, request = null, {removal = null, initialize = false} = {})
   let downloadedProfiles = request !== null ? discovered.previewProfiles : null;
   if (syncing) {
    const refreshed = [];
+   let unsupportedClient = false;
    const downloads = new Map();
    for (const {source} of sources) {
     try {
-     const raw = YAML.parse(await b.textRequest(source.url, before.mixedPort, {timeout: 45000, max: 8*1024*1024}));
+     const raw = YAML.parse(await b.textRequest(source.url, before.mixedPort, {timeout: 45000, max: 8*1024*1024, subscription: true}));
+     if (clientRejected(raw)) throw Object.assign(Error('订阅服务器拒绝当前客户端版本'), {code:'SUBSCRIPTION_CLIENT_UNSUPPORTED'});
      const document = clean(raw);
      if (!document) throw Error();
      refreshed.push({source, document});
      downloads.set(source.name, raw);
-    } catch {
+    } catch (error) {
+     unsupportedClient ||= error.code === 'SUBSCRIPTION_CLIENT_UNSUPPORTED';
      // Still attempt the remaining subscriptions before refusing the update.
     }
    }
-   if (refreshed.length !== sources.length) throw Error('订阅下载或解析失败，未改动当前配置');
+   if (refreshed.length !== sources.length) throw Error(unsupportedClient ?
+    '订阅服务器拒绝当前客户端版本，请更新链路盒子或 Clash Verge；未改动当前配置' :
+    '订阅下载或解析失败，未改动当前配置');
    sources = refreshed;
    downloadedProfiles = Object.fromEntries(downloads);
    if (sig(await b.state()) !== sig(before) ||

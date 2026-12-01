@@ -108,6 +108,49 @@ async function fixture(t) {
   refreshWith: value => {refreshed = value;}, saved: async () => JSON.parse(await fs.readFile(policy, 'utf8'))};
 }
 
+for(const syncing of [false,true])test(`${syncing?'Sync':'Save'} normalizes nullable inline fields before validation`,async t=>{
+ const f=await fixture(t);
+ const raw={proxies:['current','fast'].map(name=>({...node(name),type:'hysteria2',up:null,down:null,sni:null}))};
+ await f.write('profiles/a.yaml',raw);
+ f.b.textRequest=async url=>YAML.stringify(url.endsWith('/a')?raw:{proxies:[node('other')]});
+ f.b.validateConfig=async file=>{
+  const config=YAML.parse(await fs.readFile(file,'utf8'));
+  for(const provider of Object.values(config['proxy-providers']))for(const row of provider.payload||[]){
+   for(const key of ['up','down','sni'])assert.notEqual(row[key],null);
+  }
+ };
+ if(syncing)await sub.run(f.b);else await f.apply({a:['current','fast'],b:[]});
+ assert.equal(f.requests.filter(r=>r.route==='/configs?force=false').length,1);
+ const cache=YAML.parse(await fs.readFile(f.b.clash.managedCacheFile(f.root,'a'),'utf8'));
+ assert.equal(Object.hasOwn(cache.proxies[0],'up'),false);
+ assert.equal(raw.proxies[0].up,null);
+});
+
+test('client-version rejection notices never replace working subscriptions or selection',async t=>{
+ const f=await fixture(t);
+ await fs.writeFile(f.policy,JSON.stringify({selected_nodes:{a:['current'],b:[]}}));
+ const before=await fixtureFiles(f.data),downloads=[];
+ f.b.textRequest=async(url,_port,options)=>{
+  downloads.push(url);assert.equal(options.subscription,true);
+  return YAML.stringify({proxies:[node('❗您的客户端版本太老❗'),node('❗无法正常使用❗')]});
+ };
+ await assert.rejects(sub.run(f.b),/订阅服务器拒绝当前客户端版本/);
+ assert.equal(downloads.length,2);
+ assert.deepEqual(await fixtureFiles(f.data),before);
+ assert.equal(f.requests.length,0);
+});
+
+test('an old client-rejection cache does not prevent reopening the picker or updating',async t=>{
+ const f=await fixture(t);
+ await f.write('profiles/a.yaml',{proxies:[node('❗您的客户端版本太老❗')]});
+ const catalog=await sub.catalog(f.b);
+ assert.equal(catalog.sources[0].nodes.length,0);
+ assert.ok(catalog.sources[0].warning);
+ f.refreshWith({a:['current','fast'],b:['other']});
+ await sub.run(f.b);
+ assert.equal(f.requests.filter(r=>r.route==='/configs?force=false').length,1);
+});
+
 async function windowsRoots(t, root) {
  const app = 'io.github.clash-verge-rev.clash-verge-rev';
  const appData = path.join(path.dirname(root), 'AppData');
