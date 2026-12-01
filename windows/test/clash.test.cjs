@@ -42,6 +42,18 @@ test('controller surface sends only named reads, entry switch and validated relo
  ]);
 });
 
+test('validation reports field identifiers without leaking core output or changing live files',async t=>{
+ const {adapter,root}=await fixture(t,{validate:()=>{
+  throw Object.assign(Error('password: fixture-secret https://example.invalid/private-token'),{
+   stdout:'parse proxy provider private-owner error: filed payload[0][up] invalid,filed payload[0][down] invalid\npassword: fixture-secret',
+   stderr:'https://example.invalid/private-token',
+  });
+ }});
+ await assert.rejects(adapter.reload(root,'proxies: []',()=>assert.fail('prepare'),()=>assert.fail('rollback')),
+  {message:'配置校验失败，未改动当前代理；节点字段无效：up, down'});
+ assert.deepEqual((await fs.readdir(root)).sort(),['clash-verge.yaml','data']);
+});
+
 test('HTTP errors ignore response content and classify explicit reload rejection', async t => {
  let status = 401, body = 'password: fixture-only';
  const {adapter, root} = await fixture(t, {endpoint: {secret: 'local-test'}, validate: () => {}});

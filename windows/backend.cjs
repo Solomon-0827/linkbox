@@ -5,6 +5,7 @@ const {benchmarkSettings,expectedIP,settingChanges}=require('./preferences.cjs')
 const policy=require('./benchmark-policy.cjs');
 const {PARAMETERS,signature}=policy;
 const {sameIP}=require('./ip-address.js');
+const {normalizeNode}=require('./proxy-node.cjs');
 const {selectionOwners}=require('./reconcile.cjs');
 const {Clash, ENTRY, EXIT, readFile}=require('./clash.cjs');
 const EXPECTED='203.0.113.10',TRACE='https://www.cloudflare.com/cdn-cgi/trace';
@@ -14,7 +15,7 @@ async function writeJSON(p,v){await fs.mkdir(path.dirname(p),{recursive:true});c
 function safeError(e){return String(e.message||e).replace(/https?:\/\/[^\s]+/g,'[网络地址]').slice(0,250);}
 function isolatedConfig(entry,exit,port,iface,kind='chain',dnsPolicy={}){
  if(entry['dialer-proxy'])throw Error('该节点自带链式上游，暂不支持隔离测速');
- const a=structuredClone(entry),b=structuredClone(exit);a.name='TEST_ENTRY';a['interface-name']=iface;delete a['routing-mark'];b.name='TEST_EXIT';b['dialer-proxy']='TEST_ENTRY';delete b['interface-name'];delete b['routing-mark'];
+ const a=normalizeNode(structuredClone(entry)),b=normalizeNode(structuredClone(exit));a.name='TEST_ENTRY';a['interface-name']=iface;delete a['routing-mark'];b.name='TEST_EXIT';b['dialer-proxy']='TEST_ENTRY';delete b['interface-name'];delete b['routing-mark'];
  return {'mixed-port':port,'bind-address':'127.0.0.1','allow-lan':false,mode:'rule','log-level':'silent',ipv6:false,'interface-name':iface,'external-controller':'','tun':{enable:false},'find-process-mode':'off',profile:{'store-selected':false,'store-fake-ip':false},dns:{enable:true,ipv6:false,'enhanced-mode':'normal','default-nameserver':['223.5.5.5','119.29.29.29'],nameserver:['https://dns.alidns.com/dns-query'],'proxy-server-nameserver':['https://dns.alidns.com/dns-query'],'nameserver-policy':dnsPolicy,'proxy-server-nameserver-policy':dnsPolicy},proxies:kind==='chain'?[a,b]:[a],'proxy-groups':[],rules:[...(kind==='chain'?['DOMAIN,www.gstatic.com,TEST_ENTRY']:[]),'MATCH,'+(kind==='chain'?'TEST_EXIT':'TEST_ENTRY')]};
 }
 function providerNodes(response){
@@ -106,9 +107,16 @@ class Backend{
   }finally{this.busy=false;}
  }
 
- async textRequest(url,port=null,{timeout=12000,max=2e6,signal,accept=[200]}={}){
+ async textRequest(url,port=null,{timeout=12000,max=2e6,signal,accept=[200],subscription=false}={}){
   const u=new URL(url);if(u.protocol!=='https:')throw Error('只允许 HTTPS');
-  return new Promise((resolve,reject)=>{const agent=port?new HttpsProxyAgent('http://127.0.0.1:'+port):undefined;const req=https.get(u,{agent,signal,headers:{'User-Agent':'clash-verge/LinkBox-1.0'}},r=>{let parts=[],size=0;r.on('data',b=>{size+=b.length;if(size>max){req.destroy(Error('响应过大'));return;}parts.push(b)});r.on('error',reject);r.on('end',()=>{if(!accept.includes(r.statusCode))return reject(Error('网络响应 '+r.statusCode));resolve(Buffer.concat(parts).toString())});});const timer=setTimeout(()=>req.destroy(Error('请求超时')),timeout);req.on('error',reject);req.on('close',()=>{clearTimeout(timer);agent?.destroy()});});}
+  let userAgent='LinkBox/'+require('./package.json').version;
+  if(subscription){
+   // Advertise the actual running core's subscription capabilities, not an
+   // invented Clash Verge version. Older servers also recognize plain mihomo.
+   userAgent='mihomo';
+   try{const {version}=await this.clash.version();const match=String(version).match(/^v?(\d+\.\d+\.\d+(?:[-.][A-Za-z0-9]+)*)$/);if(match)userAgent+='/'+match[1];}catch{}
+  }
+  return new Promise((resolve,reject)=>{const agent=port?new HttpsProxyAgent('http://127.0.0.1:'+port):undefined;const req=https.get(u,{agent,signal,headers:{'User-Agent':userAgent}},r=>{let parts=[],size=0;r.on('data',b=>{size+=b.length;if(size>max){req.destroy(Error('响应过大'));return;}parts.push(b)});r.on('error',reject);r.on('end',()=>{if(!accept.includes(r.statusCode))return reject(Error('网络响应 '+r.statusCode));resolve(Buffer.concat(parts).toString())});});const timer=setTimeout(()=>req.destroy(Error('请求超时')),timeout);req.on('error',reject);req.on('close',()=>{clearTimeout(timer);agent?.destroy()});});}
  async trace(port,signal){const text=await this.textRequest(TRACE,port,{signal,timeout:PARAMETERS.traceTimeoutMs});const values=Object.fromEntries(text.split('\n').filter(x=>x.includes('=')).map(x=>{const i=x.indexOf('=');return [x.slice(0,i),x.slice(i+1)]}));if(!net.isIP(values.ip))throw Error('未取得有效出口');return {ip:values.ip,country:values.loc};}
  async ipInfo(){const s=await this.state();const v=JSON.parse(await this.textRequest('https://ipwho.is/',s.mixedPort));if(v.success!==true)throw Error('IP 属性查询失败');return {ip:v.ip,country:v.country,region:v.region,city:v.city,asn:v.connection?.asn,isp:v.connection?.isp,updatedAt:new Date().toISOString()};}
  async loadNodes({expectedIP:override}=this.settings){
@@ -119,7 +127,7 @@ class Backend{
   const nodes=new Map();
   if(selection==null){
    const plan=await entryPlan(config,this.clash,this.root).catch(()=>new Map());
-   for(const [name,{node}] of plan)if(node)nodes.set(name,node);
+   for(const [name,{node}] of plan)if(node)nodes.set(name,normalizeNode(node));
   }
   const providers=config['proxy-providers']||{};
   for(const owner of new Set(owners.values())){
@@ -131,7 +139,7 @@ class Backend{
    }
    if(!Array.isArray(list))continue;
    for(const node of list){
-    if(owners.get(node?.name)===owner&&!nodes.has(node.name))nodes.set(node.name,node);
+    if(owners.get(node?.name)===owner&&!nodes.has(node.name))nodes.set(node.name,normalizeNode(node));
    }
   }
   const exit=config.proxies?.find(n=>n.name===EXIT);

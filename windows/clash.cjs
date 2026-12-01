@@ -129,6 +129,7 @@ class Clash {
  }
 
  async providers(timeout) { return this.#call('GET', '/providers/proxies', undefined, timeout); }
+ async version() { return this.#call('GET', '/version'); }
  async connections(timeout) { return this.#call('GET', '/connections', undefined, timeout); }
  async switchEntry(name) { await this.#call('PUT', ENTRY_ROUTE, {name}); }
 
@@ -142,8 +143,14 @@ class Clash {
    // The core lookup can yield to another config resolution before -d is read.
    else await exec(await this.corePath(), ['-t', '-d', validationRoot(), '-f', file],
     {windowsHide: true, timeout: 30000, maxBuffer: 2e6});
-  } catch {
-   throw Error('配置校验失败，未改动当前代理');
+  } catch (error) {
+   const output=String(error.stdout || '')+'\n'+String(error.stderr || '');
+   // Only expose field identifiers. Raw core output can contain credentials,
+   // subscription URLs, node names and the complete validation command.
+   const fields=[...new Set(Array.from(output.matchAll(/(?:filed|field) payload\[\d+\]\[([A-Za-z][A-Za-z0-9_-]{0,40})\] invalid/g),match=>match[1]))];
+   const message=error.code==='ENOENT'?'无法启动校验内核，未改动当前代理':
+    error.killed?'配置校验超时，未改动当前代理':'配置校验失败，未改动当前代理';
+   throw Error(message+(fields.length?'；节点字段无效：'+fields.join(', '):''));
   } finally {
    await fs.rm(temp, {recursive: true, force: true});
   }

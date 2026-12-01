@@ -13,6 +13,40 @@ function fakeBackend(folder, Constructor=Backend) {
 function mockConfig(b, config = {proxies:[]}) {
  b.clash.config = async () => ({root:b.dataDir, config});
 }
+
+test('subscription requests advertise the running Mihomo version and safely fall back',async t=>{
+ const https=require('node:https'),{EventEmitter}=require('node:events');
+ const b=new Backend('unused'),headers=[];
+ t.mock.method(https,'get',(_url,options,respond)=>{
+  headers.push(options.headers);
+  const req=new EventEmitter();
+  req.destroy=error=>{if(error)req.emit('error',error);req.emit('close');};
+  queueMicrotask(()=>{
+   const response=new EventEmitter();response.statusCode=200;respond(response);
+   response.emit('data',Buffer.from('fixture'));response.emit('end');req.emit('close');
+  });
+  return req;
+ });
+ b.clash.version=async()=>({version:'v1.19.33'});
+ assert.equal(await b.textRequest('https://example.invalid',null,{subscription:true}),'fixture');
+ assert.equal(headers.at(-1)['User-Agent'],'mihomo/1.19.33');
+ b.clash.version=async()=>{throw Error('controller unavailable');};
+ await b.textRequest('https://example.invalid',null,{subscription:true});
+ assert.equal(headers.at(-1)['User-Agent'],'mihomo');
+ b.clash.version=async()=>({version:'invalid\r\nInjected: header'});
+ await b.textRequest('https://example.invalid',null,{subscription:true});
+ assert.equal(headers.at(-1)['User-Agent'],'mihomo');
+ await b.textRequest('https://example.invalid');
+ assert.match(headers.at(-1)['User-Agent'],/^LinkBox\//);
+});
+
+test('isolated probes normalize optional nulls without editing the saved relay',()=>{
+ const relay={name:'relay',type:'hysteria2',server:'example.invalid',port:443,up:null,down:null,sni:null};
+ const config=isolatedConfig(relay,{name:EXIT,sni:null},12345,'fixture');
+ for(const node of config.proxies)for(const key of ['up','down','sni'])assert.notEqual(node[key],null);
+ assert.equal(relay.sni,null);
+ assert.equal(config.proxies[1]['dialer-proxy'],'TEST_ENTRY');
+});
 test('Claude proxy exit checks compare parsed addresses',()=>{
  const rows=[{LocalPort:5000,LocalAddress:'127.0.0.1'}];
  const connections=[{metadata:{sourcePort:'5000',sourceIP:'127.0.0.1',host:'api.anthropic.com'},chains:['美国静态家宽']}];
